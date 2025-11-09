@@ -292,7 +292,7 @@ Questo progetto è fornito così com'è per uso personale.
 
 ## Disclaimer
 
-Questo strumento è fornito solo per scopi educativi e uso personale. L'autore non si assume alcuna responsabilità per l'uso di questo software o per qualsiasi conseguenza derivante dal suo utilizzo. Gli utenti sono gli unici responsabili di:
+Questo strumento è fornito solo per scopi educativi e uso personale. È stato sviluppato con supporto di IA generativa, e per questo l'autore non assicura una funzionalità totalmente affidabile. L'autore inoltre non si assume alcuna responsabilità per l'uso di questo software o per qualsiasi conseguenza derivante dal suo utilizzo. Gli utenti sono gli unici responsabili di:
 
 - Assicurarsi di avere il diritto legale di scaricare contenuti da qualsiasi canale Telegram
 - Rispettare le leggi sul copyright nella propria giurisdizione
@@ -308,7 +308,3 @@ Per problemi o domande:
 2. Rivedi gli esempi di comandi
 3. Assicurati che il tuo `telegram.conf` sia configurato correttamente
 4. Verifica di avere una connessione internet stabile
-
----
-
-**Buon download!** 📚

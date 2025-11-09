@@ -292,7 +292,7 @@ This project is provided as-is for personal use.
 
 ## Disclaimer
 
-This tool is provided for educational and personal use only. The author takes no responsibility for how this software is used or any consequences of its use. Users are solely responsible for:
+This tool is provided for educational and personal use only. This tool ahs been developed with the support of generative AI and as such the author does not promise full reliability. The author takes no responsibility for how this software is used or any consequences of its use. Users are solely responsible for:
 
 - Ensuring they have the legal right to download content from any Telegram channel
 - Complying with copyright laws in their jurisdiction
@@ -308,7 +308,3 @@ For issues or questions:
 2. Review command examples
 3. Ensure your `telegram.conf` is correctly configured
 4. Check that you have a stable internet connection
-
----
-
-**Happy downloading!** 📚
