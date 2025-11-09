@@ -7,60 +7,21 @@ from telethon.tl.types import MessageMediaDocument
 from helpers import make_client
 import pytz
 import random
-from aiohttp import ClientConnectorError
 from telethon.errors import SecurityError, AuthKeyUnregisteredError, RPCError
 from tqdm.asyncio import tqdm
+from config import load_config
+from telethon.tl.types import MessageMediaDocument
+from telethon import events
+from metadata import get_book_metadata
 
 # Global download semaphore - will be set based on concurrency parameter
 # Protects against Telethon internal state issues during concurrent downloads
 _TELETHON_DOWNLOAD_LOCK = None
+
+# Metadata fetching semaphore - limits concurrent API calls
+# Set to higher value than downloads since metadata is lighter weight
+_METADATA_LOCK = None
 # === METADATA HELPERS ===
-
-def extract_title(filename: str) -> str:
-    name = os.path.splitext(filename)[0]
-    name = re.sub(r"[_\-\.]+", " ", name)
-    name = re.sub(r"\b(\d{4}|ISBN\d*|[0-9]+)\b", "", name, flags=re.IGNORECASE)
-    return name.strip()
-
-def fetch_metadata_openlibrary(title: str):
-    url = f"https://openlibrary.org/search.json?title={requests.utils.quote(title)}&limit=1"
-    r = requests.get(url, timeout=10)
-    if not r.ok or not r.json().get("docs"):
-        return None
-    doc = r.json()["docs"][0]
-    return {
-        "source": "openlibrary",
-        "title": doc.get("title"),
-        "author": ", ".join(doc.get("author_name", [])),
-        "year": doc.get("first_publish_year"),
-        "cover_url": f"https://covers.openlibrary.org/b/id/{doc['cover_i']}-L.jpg" if doc.get("cover_i") else None,
-        "subjects": doc.get("subject", [])[:5],
-    }
-
-def fetch_metadata_googlebooks(title: str):
-    url = f"https://www.googleapis.com/books/v1/volumes?q={requests.utils.quote(title)}"
-    r = requests.get(url, timeout=10)
-    if not r.ok:
-        return None
-    items = r.json().get("items")
-    if not items:
-        return None
-    info = items[0]["volumeInfo"]
-    return {
-        "source": "googlebooks",
-        "title": info.get("title"),
-        "author": ", ".join(info.get("authors", [])),
-        "year": info.get("publishedDate"),
-        "cover_url": info.get("imageLinks", {}).get("thumbnail"),
-        "description": info.get("description"),
-    }
-
-def get_book_metadata(filename: str):
-    title = extract_title(filename)
-    meta = fetch_metadata_openlibrary(title)
-    if not meta:
-        meta = fetch_metadata_googlebooks(title)
-    return meta or {"title": title, "source": None}
 
 
 async def async_retry(fn, retries=3, base_delay=2.0, jitter=0.5, on_fail=None):
@@ -79,99 +40,7 @@ async def async_retry(fn, retries=3, base_delay=2.0, jitter=0.5, on_fail=None):
             print(f"⚠️  Attempt {attempt}/{retries} failed ({type(e).__name__}), retrying in {delay:.1f}s...")
             await asyncio.sleep(delay)
 
-# === MANIFEST HANDLER ===
-
-def load_manifest(manifest_path: Path) -> dict:
-    if manifest_path.exists():
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
-
-def save_manifest_entry(manifest_path: Path, entry: dict):
-    manifest = load_manifest(manifest_path)
-    manifest[entry["filename"]] = entry
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2, ensure_ascii=False)
-
-
 # === CORE DOWNLOAD LOGIC ===
-
-async def _download_message(msg, download_dir: Path, manifest_path: Path):
-    """Download and enrich a single message document with retries."""
-    total_size = msg.file.size or 0
-    def callback(current, total):
-        bar.n = current
-        bar.total = total
-        bar.refresh()
-    filename = msg.file.name
-    bar = tqdm(total=total_size, unit='B', unit_scale=True, desc=f"📥 Downloading: {filename[:40]}")
-
-    # print(f"📥 Downloading: {filename}")
-
-    # --- file download with retry ---
-    async def do_download():
-        return await msg.download_media(file=download_dir, progress_callback=callback)
-
-    try:
-        path = await async_retry(do_download, retries=4, base_delay=2)
-    except Exception as e:
-        print(f"❌ Failed to download {filename}: {e}")
-        return
-    # print(f"✅ Saved: {path}")
-
-    # --- metadata lookup with retry ---
-    async def get_meta():
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, lambda: get_book_metadata(filename))
-
-    try:
-        meta = await async_retry(get_meta, retries=3, base_delay=1)
-    except Exception as e:
-        print(f"⚠️ Metadata fetch failed for {filename}: {e}")
-        meta = {"title": filename, "source": None}
-
-    # --- metadata file ---
-    meta_path = os.path.splitext(path)[0] + ".json"
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2, ensure_ascii=False)
-    # print(f"🧾 Metadata saved: {meta_path}")
-
-    # --- cover fetch with retry ---
-    cover_path = None
-    if meta.get("cover_url"):
-        cover_path = os.path.splitext(path)[0] + "_cover.jpg"
-
-        async def do_cover():
-            resp = requests.get(meta["cover_url"], timeout=10)
-            if not resp.ok:
-                raise ClientConnectorError(None, OSError("Cover fetch failed"))
-            with open(cover_path, "wb") as imgf:
-                imgf.write(resp.content)
-
-        try:
-            await async_retry(do_cover, retries=3, base_delay=2)
-            # print(f"🖼️ Cover saved: {cover_path}")
-        except Exception as e:
-            print(f"⚠️ Cover fetch failed: {e}")
-
-    # --- manifest entry ---
-    entry = {
-        "filename": filename,
-        "path": str(path),
-        "metadata_file": str(meta_path),
-        "cover_file": str(cover_path) if cover_path else None,
-        "size_bytes": msg.file.size,
-        "message_id": msg.id,
-        "date": msg.date.isoformat(),
-        "title": meta.get("title"),
-        "author": meta.get("author"),
-        "source": meta.get("source"),
-        "last_synced": datetime.now(tz=pytz.timezone("UTC")).isoformat()
-    }
-    save_manifest_entry(manifest_path, entry)
 
 async def reconnect_on_security_error(api_id, api_hash, session_name, client_factory):
     """
@@ -220,6 +89,7 @@ async def download_existing_books(
     force: bool = False,
     rescan: bool = False,
     verify_hash: bool = False,
+    fetch_metadata: bool = False,
 ):
     """
     Downloads all .pdf/.epub from the channel.
@@ -227,11 +97,9 @@ async def download_existing_books(
       - force: re-download even if file exists.
       - rescan: ignore last_msg_id checkpoint and read full history.
       - verify_hash: compute SHA256 to ensure file integrity.
+      - fetch_metadata: fetch book metadata and covers from OpenLibrary/Google Books.
     """
-    from config import load_config
-    from helpers import make_client
-    from telethon.tl.types import MessageMediaDocument
-    from telethon import events
+
 
     cfg = load_config()
     api_id, api_hash = cfg["api_id"], cfg["api_hash"]
@@ -248,8 +116,12 @@ async def download_existing_books(
         print(f"⚠️  Concurrency capped at 5 (requested: {concurrency}) to prevent Telethon issues")
 
     # Initialize global download semaphore
-    global _TELETHON_DOWNLOAD_LOCK
+    global _TELETHON_DOWNLOAD_LOCK, _METADATA_LOCK
     _TELETHON_DOWNLOAD_LOCK = asyncio.Semaphore(safe_concurrency)
+
+    # Initialize metadata semaphore (allow more concurrency since it's lighter)
+    # Cap at 10 to avoid rate limiting from OpenLibrary/Google Books APIs
+    _METADATA_LOCK = asyncio.Semaphore(min(safe_concurrency * 2, 10))
 
     # Use a while loop to handle restarts without recursion
     while True:
@@ -347,6 +219,35 @@ async def download_existing_books(
                         print(f"   SHA256: {hash_value}")
                 else:
                     print(f"⚠️ Size mismatch for {filename} ({size}/{expected_size})")
+
+                # Metadata enrichment (if enabled)
+                if fetch_metadata and integrity_ok:
+                    async with _METADATA_LOCK:
+                        try:
+                            # Fetch metadata in executor to avoid blocking
+                            loop = asyncio.get_event_loop()
+                            meta = await loop.run_in_executor(None, lambda: get_book_metadata(filename))
+
+                            # Save metadata JSON
+                            meta_path = target_path.with_suffix(target_path.suffix).with_name(target_path.stem + ".json")
+                            with open(meta_path, "w", encoding="utf-8") as f:
+                                json.dump(meta, f, indent=2, ensure_ascii=False)
+
+                            # Download cover image if available
+                            if meta.get("cover_url"):
+                                cover_path = target_path.with_suffix(target_path.suffix).with_name(target_path.stem + "_cover.jpg")
+                                try:
+                                    resp = requests.get(meta["cover_url"], timeout=10)
+                                    if resp.ok:
+                                        with open(cover_path, "wb") as imgf:
+                                            imgf.write(resp.content)
+                                        print(f"   🖼️  Cover: {cover_path.name}")
+                                except Exception as e:
+                                    print(f"   ⚠️  Cover fetch failed: {e}")
+
+                            print(f"   📘 Metadata: {meta.get('title', 'N/A')} by {meta.get('author', 'N/A')}")
+                        except Exception as e:
+                            print(f"   ⚠️  Metadata fetch failed: {e}")
 
             except asyncio.CancelledError:
                 print(f"⏹️  Cancelled safely: {getattr(msg.file, 'name', 'unknown')}")
