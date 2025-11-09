@@ -290,6 +290,17 @@ python main.py metadata --concurrency 20
 
 Questo progetto è fornito così com'è per uso personale.
 
+## Disclaimer
+
+Questo strumento è fornito solo per scopi educativi e uso personale. L'autore non si assume alcuna responsabilità per l'uso di questo software o per qualsiasi conseguenza derivante dal suo utilizzo. Gli utenti sono gli unici responsabili di:
+
+- Assicurarsi di avere il diritto legale di scaricare contenuti da qualsiasi canale Telegram
+- Rispettare le leggi sul copyright nella propria giurisdizione
+- Rispettare i Termini di Servizio di Telegram
+- Qualsiasi contenuto scaricato utilizzando questo strumento
+
+Lo strumento in sé è un'utilità neutra per scaricare file da canali Telegram a cui si ha accesso. Non aggira alcuna misura di sicurezza o restrizione di accesso. Utilizzalo in modo responsabile ed etico.
+
 ## Supporto
 
 Per problemi o domande:
