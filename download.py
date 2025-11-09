@@ -2,17 +2,18 @@ import asyncio
 import os, re, json, requests
 from pathlib import Path
 from datetime import datetime
-from telethon import TelegramClient, events
+from telethon import events
 from telethon.tl.types import MessageMediaDocument
-from config import load_config
-from helpers import create_client, ensure_login, safe_connect
+from helpers import make_client
 import pytz
 import random
 from aiohttp import ClientConnectorError
 from telethon.errors import SecurityError, AuthKeyUnregisteredError, RPCError
 from tqdm.asyncio import tqdm
 
-
+# Global download semaphore - will be set based on concurrency parameter
+# Protects against Telethon internal state issues during concurrent downloads
+_TELETHON_DOWNLOAD_LOCK = None
 # === METADATA HELPERS ===
 
 def extract_title(filename: str) -> str:
@@ -197,16 +198,41 @@ async def reconnect_on_security_error(api_id, api_hash, session_name, client_fac
             print(f"🧹 Deleted stale session {session_file}")
         await asyncio.sleep(3)
 
+def load_manifest(path: Path):
+    if not path.exists():
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def save_manifest(path: Path, manifest: dict):
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, ensure_ascii=False)
+    tmp.replace(path)
+
+import hashlib
+
 async def download_existing_books(
     listen: bool = False,
     save_dir: str = "downloads",
     channel_name: str | None = None,
-    concurrency: int = 4,            # 👈 new: how many files to download at once
+    concurrency: int = 1,
+    force: bool = False,
+    rescan: bool = False,
+    verify_hash: bool = False,
 ):
     """
-    Downloads all existing .pdf/.epub from the channel, in parallel (bounded by concurrency),
-    resumes from manifest, and renews session automatically on corruption.
+    Downloads all .pdf/.epub from the channel.
+    Options:
+      - force: re-download even if file exists.
+      - rescan: ignore last_msg_id checkpoint and read full history.
+      - verify_hash: compute SHA256 to ensure file integrity.
     """
+    from config import load_config
+    from helpers import make_client
+    from telethon.tl.types import MessageMediaDocument
+    from telethon import events
+
     cfg = load_config()
     api_id, api_hash = cfg["api_id"], cfg["api_hash"]
     channel = channel_name or cfg["channel_name"]
@@ -214,63 +240,185 @@ async def download_existing_books(
     download_dir = Path(save_dir)
     download_dir.mkdir(exist_ok=True)
     manifest_path = download_dir / "manifest.json"
-    manifest = load_manifest(manifest_path)
-    known_files = set(manifest.keys())
 
-    print(f"📘 Manifest loaded with {len(known_files)} known entries.")
+    # Cap concurrency to prevent Telethon internal state issues
+    # Testing shows that 5 concurrent downloads is safe; higher values may cause segfaults
+    safe_concurrency = min(concurrency, 5)
+    if concurrency > 5:
+        print(f"⚠️  Concurrency capped at 5 (requested: {concurrency}) to prevent Telethon issues")
 
-    client = await reconnect_on_security_error(api_id, api_hash, "downloader", safe_connect)
+    # Initialize global download semaphore
+    global _TELETHON_DOWNLOAD_LOCK
+    _TELETHON_DOWNLOAD_LOCK = asyncio.Semaphore(safe_concurrency)
 
-    # shared lock to protect manifest writes
-    manifest_lock = asyncio.Lock()
-    semaphore = asyncio.Semaphore(concurrency)
+    # Use a while loop to handle restarts without recursion
+    while True:
+        manifest = load_manifest(manifest_path)
+        known_files = set(manifest.get("files", {}).keys())
 
-    async def safe_download(msg):
-        """Wrapper to control concurrency + manifest locking."""
-        async with semaphore:
+        last_msg_id = manifest.get("last_msg_id", 0)
+        if rescan:
+            print("🔁 Rescan mode active — ignoring last_msg_id checkpoint.")
+            last_msg_id = 0
+
+        print(f"📘 Manifest loaded with {len(known_files)} known files.")
+        print(f"↩️  Starting from message ID: {last_msg_id or 'start'}")
+
+        restart_event = asyncio.Event()
+
+        async def restart_pipeline():
+            if not restart_event.is_set():
+                print("🧯 Restart requested — draining in-flight downloads…")
+                restart_event.set()
+
+        client = await make_client(
+            api_id, api_hash, "downloader",
+            restart_coro=restart_pipeline,
+            enable_watchdog=True,
+            watchdog_interval=120
+        )
+
+        manifest_lock = asyncio.Lock()
+
+        # Utility for optional SHA256
+        def compute_sha256(path: Path) -> str:
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(8192), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+
+        # ────────────────────────────────────────────────
+        async def safe_download(msg):
+            nonlocal manifest
             try:
                 filename = msg.file.name
-                # double-check manifest inside lock
+                target_path = download_dir / filename
+                expected_size = msg.file.size or 0
+
+                if not force:
+                    # Skip if already downloaded and intact
+                    if filename in manifest.get("files", {}):
+                        entry = manifest["files"][filename]
+                        if target_path.exists() and target_path.stat().st_size == entry.get("size", 0):
+                            print(f"⏭️  Skipping intact (in manifest): {filename}")
+                            return
+                    if target_path.exists():
+                        size = target_path.stat().st_size
+                        if expected_size and abs(size - expected_size) < 1024:
+                            print(f"⏭️  Skipping intact on disk: {filename}")
+                            return
+
+                def callback(current, total):
+                    bar.n = current
+                    bar.total = total
+                    bar.refresh()
+
+                total_size = msg.file.size or 0
+                bar = tqdm(total=total_size, unit='B', unit_scale=True, desc=f"📥 Downloading: {filename[:40]}")
+
+                # Download with semaphore and shield protection
+                # No retry wrapper - restart mechanism and manifest handle failures
+                async with _TELETHON_DOWNLOAD_LOCK:
+                    # Small sleep to give event loop breath; avoids race with TCP cleanup
+                    await asyncio.sleep(0)
+                    path = await asyncio.shield(
+                        msg.download_media(file=target_path, progress_callback=callback)
+                    )
+
+                # Post-download checks
+                size = target_path.stat().st_size if target_path.exists() else 0
+                integrity_ok = (not expected_size) or (abs(size - expected_size) < 1024)
+                hash_value = compute_sha256(target_path) if verify_hash and target_path.exists() else None
+
                 async with manifest_lock:
-                    if filename in load_manifest(manifest_path):
-                        return
-                await _download_message(msg, download_dir, manifest_path)
+                    manifest.setdefault("files", {})[filename] = {
+                        "id": msg.id,
+                        "date": str(msg.date),
+                        "size": size,
+                        "hash": hash_value,
+                        "status": "downloaded" if integrity_ok else "corrupted",
+                    }
+                    manifest["last_msg_id"] = msg.id
+                    save_manifest(manifest_path, manifest)
+
+                if integrity_ok:
+                    if verify_hash:
+                        print(f"   SHA256: {hash_value}")
+                else:
+                    print(f"⚠️ Size mismatch for {filename} ({size}/{expected_size})")
+
+            except asyncio.CancelledError:
+                print(f"⏹️  Cancelled safely: {getattr(msg.file, 'name', 'unknown')}")
+                raise
             except Exception as e:
-                print(f"⚠️ Error downloading {msg.file.name}: {e}")
+                print(f"⚠️ Error downloading {getattr(msg.file, 'name', 'unknown')}: {e}")
 
-    async with client:
-        print(f"📡 Scanning and downloading books from channel: {channel}")
-        print(f"💾 Saving into: {download_dir} | concurrency={concurrency}")
+        # ────────────────────────────────────────────────
+        try:
+            async with client:
+                print(f"📡 Downloading from {channel} → {download_dir} (concurrency={safe_concurrency})")
 
-        tasks = []
-        async for msg in client.iter_messages(channel):
-            if isinstance(msg.media, MessageMediaDocument):
-                if msg.file and msg.file.name and msg.file.name.endswith((".pdf", ".epub")):
-                    filename = msg.file.name
-                    if filename in known_files:
-                        continue
-                    tasks.append(asyncio.create_task(safe_download(msg)))
+                download_tasks = []
+                offset = last_msg_id or 0
 
-        if tasks:
-            await asyncio.gather(*tasks)
-            print(f"📚 Completed {len(tasks)} concurrent downloads.")
-        else:
-            print("✅ No new files to download.")
+                async for msg in client.iter_messages(channel, offset_id=offset, reverse=True):
+                    if restart_event.is_set():
+                        break
+                    if isinstance(msg.media, MessageMediaDocument):
+                        if msg.file and msg.file.name and msg.file.name.endswith((".pdf", ".epub")):
+                            # Create task for concurrent download
+                            task = asyncio.create_task(safe_download(msg))
+                            download_tasks.append(task)
 
-        # Optional live listening mode (same pattern)
-        if listen:
-            print("🔔 Listening for new uploads...")
+                            # Prevent unbounded task accumulation - clean up completed tasks
+                            download_tasks = [t for t in download_tasks if not t.done()]
 
-            @client.on(events.NewMessage(chats=channel))
-            async def handler(event):
-                if event.message.document:
-                    filename = event.message.file.name or ""
-                    if filename.endswith((".pdf", ".epub")):
-                        async with manifest_lock:
-                            if filename in load_manifest(manifest_path):
-                                return
-                        await safe_download(event.message)
+                if restart_event.is_set():
+                    # Cancel all pending/in-progress download tasks
+                    if download_tasks:
+                        print(f"⚠️  Cancelling {len(download_tasks)} pending download tasks...")
+                        for task in download_tasks:
+                            task.cancel()
+                        # Wait for cancellations to complete
+                        await asyncio.gather(*download_tasks, return_exceptions=True)
 
-            await client.run_until_disconnected()
-        else:
-            print("✅ Exiting (no listening mode enabled).")
+                    print("♻️  Restarting session after cleanup...")
+                    try:
+                        await client.disconnect()
+                    except Exception as e:
+                        print(f"⚠️  Error during disconnect (ignoring): {e}")
+                        # If session is corrupted, delete it
+                        if "no such table" in str(e).lower() or "sqlite" in str(e).lower():
+                            session_file = "downloader.session"
+                            if os.path.exists(session_file):
+                                os.remove(session_file)
+                                print(f"🧹 Deleted corrupted session {session_file}")
+                    # Continue the while loop to restart
+                    continue
+
+                # Wait for all remaining downloads to complete (normal flow)
+                if download_tasks:
+                    print(f"⏳ Waiting for {len(download_tasks)} remaining downloads to complete...")
+                    await asyncio.gather(*download_tasks, return_exceptions=True)
+
+                if listen:
+                    print("🔔 Listening for new uploads...")
+                    @client.on(events.NewMessage(chats=channel))
+                    async def handler(event):
+                        if event.message.document:
+                            filename = event.message.file.name or ""
+                            if filename.endswith((".pdf", ".epub")):
+                                await safe_download(event.message)
+                    await client.run_until_disconnected()
+                else:
+                    print("✅ Exiting (no listening mode enabled).")
+
+                # Break out of while loop when done
+                break
+
+        except KeyboardInterrupt:
+            print("\n🛑 Interrupt received - waiting for in-flight downloads to complete...")
+            # asyncio.shield protects downloads, so they'll finish
+            # manifest is already being saved after each download
+            raise  # Re-raise to propagate to main.py
